@@ -9,6 +9,7 @@ struct CharacteristicNotifyTaskSpec: PeripheralTaskSpec {
 
     enum Stage {
 
+        case resetting
         case applying
     }
 

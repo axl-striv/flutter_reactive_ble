@@ -1,4 +1,7 @@
 import CoreBluetooth
+#if os(iOS)
+import UIKit
+#endif
 
 typealias RSSI = Int
 
@@ -37,6 +40,45 @@ final class Central {
                                         object: nil, userInfo: data)
     }
 
+    private static let strideCharacteristicUUID = CBUUID(string: "beb5483e-36e1-4688-b7f5-ea07361b26a8")
+    private static let leftStrideServiceUUID = CBUUID(string: "4fafc201-1fb5-459e-8fcc-c5c9c331914b")
+    private static let rightStrideServiceUUID = CBUUID(string: "4fafc202-1fb5-459e-8fcc-c5c9c331914b")
+    private var uncertainStrideNotifications = Set<PeripheralID>()
+
+    private func strideSide(of characteristic: CBCharacteristic) -> String? {
+        guard characteristic.uuid == Self.strideCharacteristicUUID,
+              let service = characteristic.service else { return nil }
+        switch service.uuid {
+        case Self.leftStrideServiceUUID: return "left"
+        case Self.rightStrideServiceUUID: return "right"
+        default: return nil
+        }
+    }
+
+    private func traceStrideNotify(_ event: String, characteristic: CBCharacteristic,
+                                   enabled: Bool, error: Error? = nil) {
+        guard let side = strideSide(of: characteristic) else { return }
+        trace(event, device: characteristic.service?.peripheral?.identifier, error: error,
+              fields: ["side": side, "state": enabled ? 1 : 0])
+    }
+
+    private func applyNotifyValue(_ enabled: Bool, to characteristic: CBCharacteristic) -> Bool {
+        guard let peripheral = characteristic.service?.peripheral else { return false }
+        traceStrideNotify("stride_notify_applied", characteristic: characteristic, enabled: enabled)
+        peripheral.setNotifyValue(enabled, for: characteristic)
+        return true
+    }
+
+    private func startNotifyTasks(for key: CharacteristicInstance, characteristic: CBCharacteristic) {
+        let requiresReset = strideSide(of: characteristic) != nil
+            && uncertainStrideNotifications.contains(key.peripheralID)
+        characteristicNotifyRegistry.updateTasksUntilRunning(key: key) { task in
+            task.start(isNotifying: characteristic.isNotifying, requiresReset: requiresReset) {
+                self.applyNotifyValue($0, to: characteristic)
+            }
+        }
+    }
+
     typealias StateChangeHandler = (Central, CBManagerState) -> Void
     typealias DiscoveryHandler = (Central, CBPeripheral, AdvertisementData, RSSI) -> Void
     typealias ConnectionChangeHandler = (Central, CBPeripheral, ConnectionChange) -> Void
@@ -54,10 +96,74 @@ final class Central {
     private(set) var isScanning = false
     private(set) var activePeripherals = [PeripheralID: CBPeripheral]()
     private(set) var connectRegistry = PeripheralTaskRegistry<ConnectTaskController>()
+    // Native cancellation is asynchronous; keep ownership until its terminal callback.
+    private var retiringConnections = Set<PeripheralID>()
+    private var pendingConnections = [PeripheralID: () -> Void]()
     private let servicesWithCharacteristicsDiscoveryRegistry = PeripheralTaskRegistry<ServicesWithCharacteristicsDiscoveryTaskController>()
     private let characteristicNotifyRegistry = PeripheralTaskRegistry<CharacteristicNotifyTaskController>()
     private let characteristicWriteRegistry = PeripheralTaskRegistry<CharacteristicWriteTaskController>()
     private let readRssiRegistry = PeripheralTaskRegistry<ReadRssiTaskController>()
+    private let onConnectionChange: ConnectionChangeHandler
+    private var pendingRecovery = [PeripheralID: PendingConnectionRecovery]()
+
+    /// Called on the central's main queue. A queued didConnect must win over
+    /// timeout recovery; never cancel a link that the OS already established.
+    func recoverPendingConnection(_ id: PeripheralID, completion: @escaping (Bool) -> Void) {
+        #if os(iOS)
+        guard UIApplication.shared.applicationState == .active else {
+            completion(false)
+            return
+        }
+        #endif
+        guard pendingRecovery[id] == nil,
+              let peripheral = try? resolve(known: id) else {
+            completion(false)
+            return
+        }
+        if peripheral.state == .connected && !retiringConnections.contains(id) {
+            connectRegistry.updateTask(key: id, action: { $0.handleConnectionChange(.connected) })
+            completion(false)
+            return
+        }
+        if peripheral.state == .disconnected && activePeripherals[id] == nil &&
+            restoredPeripherals[id] == nil && !retiringConnections.contains(id) {
+            // This Central has no outstanding owner; terminal cleanup already ran.
+            completion(true)
+            return
+        }
+        let request = PendingConnectionRecovery(completion)
+        pendingRecovery[id] = request
+        // Join an existing cancellation; it remains the sole owner until its
+        // terminal callback. Do not cancel or clean up a second time.
+        if !retiringConnections.contains(id) {
+            disconnect(from: id)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            // No acknowledgement means no permission to start a competing attempt.
+            if self?.pendingRecovery[id] === request {
+                self?.pendingRecovery.removeValue(forKey: id)
+            }
+            request.finish(false)
+        }
+    }
+
+    private func finishRetiringConnection(_ peripheral: CBPeripheral, change: ConnectionChange) {
+        let id = peripheral.identifier
+        // Retire tasks without another radio cancellation: the old link is terminal.
+        connectRegistry.updateTasks(in: id) { $0.retire(error: PluginError.connectionLost) }
+        eject(peripheral, error: PluginError.connectionLost)
+        retiringConnections.remove(id)
+        let recovery = pendingRecovery.removeValue(forKey: id)
+        if let restart = pendingConnections.removeValue(forKey: id), state == .poweredOn {
+            restart()
+            // A normal replacement now owns the link; Dart must not replace it again.
+            recovery?.finish(false)
+        } else {
+            onConnectionChange(self, peripheral, change)
+            recovery?.finish(true)
+        }
+    }
+
     // Peripherals iOS handed back on a state-restoration relaunch. Held only so
     // CoreBluetooth keeps their links until Dart connects to them again.
     private var restoredPeripherals = [PeripheralID: CBPeripheral]()
@@ -82,16 +188,24 @@ final class Central {
         onServicesWithCharacteristicsInitialDiscovery: @escaping ServicesWithCharacteristicsDiscoveryHandler,
         onCharacteristicValueUpdate: @escaping CharacteristicValueUpdateHandler
     ) {
+        self.onConnectionChange = onConnectionChange
         self.onServicesWithCharacteristicsInitialDiscovery = onServicesWithCharacteristicsInitialDiscovery
         self.centralManagerDelegate = CentralManagerDelegate(
             onStateChange: papply(weak: self) { central, state in
                 central.trace("state_changed", fields: ["state": state.rawValue])
                 if state != .poweredOn {
-                    central.activePeripherals.forEach { _, peripheral in
+                    central.finishPendingRecoveries()
+                    central.pendingConnections.removeAll()
+                    central.restoredPeripherals.removeAll()
+                    central.activePeripherals.forEach { id, peripheral in
                         let error = Failure.notPoweredOn(actualState: state)
+                        central.connectRegistry.updateTask(key: id) {
+                            $0.handleConnectionChange(.disconnected(error))
+                        }
                         central.eject(peripheral, error: error)
                         onConnectionChange(central, peripheral, .disconnected(error))
                     }
+                    central.retiringConnections.removeAll()
                 }
                 onStateChange(central, state)
             },
@@ -106,6 +220,15 @@ final class Central {
                     central.trace("did_fail_to_connect", device: peripheral.identifier, error: error)
                 case .disconnected(let error):
                     central.trace("did_disconnect", device: peripheral.identifier, error: error)
+                }
+                if central.retiringConnections.contains(peripheral.identifier) {
+                    if case .connected = change {
+                        // A connection can win the race with cancellation. It is still retired.
+                        central.centralManager.cancelPeripheralConnection(peripheral)
+                        return
+                    }
+                    central.finishRetiringConnection(peripheral, change: change)
+                    return
                 }
                 central.connectRegistry.updateTask(
                     key: peripheral.identifier,
@@ -140,19 +263,26 @@ final class Central {
                 )
             },
             onCharacteristicNotificationStateUpdate: papply(weak: self) { central, characteristic, error in
+                central.traceStrideNotify("stride_notify_callback", characteristic: characteristic,
+                                          enabled: characteristic.isNotifying, error: error)
                 guard let q = try? CharacteristicInstance(characteristic)
                 else {
                     return
                 }
 
-                central.characteristicNotifyRegistry.updateTask(
-                    key: q,
-                    action: { $0.complete(error: error) }
-                )
-                central.characteristicNotifyRegistry.updateTasksUntilRunning(
-                    key: q,
-                    action: { $0.start(characteristic: characteristic) }
-                )
+                if central.strideSide(of: characteristic) != nil {
+                    if error != nil && characteristic.isNotifying {
+                        central.uncertainStrideNotifications.insert(q.peripheralID)
+                    } else if !characteristic.isNotifying {
+                        central.uncertainStrideNotifications.remove(q.peripheralID)
+                    }
+                }
+                central.characteristicNotifyRegistry.updateTask(key: q) { task in
+                    task.complete(error: error, isNotifying: characteristic.isNotifying) {
+                        central.applyNotifyValue($0, to: characteristic)
+                    }
+                }
+                central.startNotifyTasks(for: q, characteristic: characteristic)
             },
             onCharacteristicValueUpdate: papply(weak: self) { central, characteristic, error in
                 guard let q = try? CharacteristicInstance(characteristic)
@@ -188,7 +318,16 @@ final class Central {
         trace("central_created")
     }
 
-    deinit { trace("central_released") }
+    deinit {
+        finishPendingRecoveries()
+        trace("central_released")
+    }
+
+    private func finishPendingRecoveries() {
+        let requests = Array(pendingRecovery.values)
+        pendingRecovery.removeAll()
+        requests.forEach { $0.finish(false) }
+    }
 
     var state: CBManagerState { return centralManager.state }
 
@@ -210,6 +349,19 @@ final class Central {
               fields: ["timeout_ms": Int((timeout ?? 0) * 1000)])
         let peripheral = try resolve(known: peripheralID)
 
+        if activePeripherals[peripheralID] != nil || retiringConnections.contains(peripheralID) {
+            // Record the replacement before cancellation can deliver terminal cleanup.
+            pendingConnections[peripheralID] = { [weak self] in
+                self?.startConnection(to: peripheral, discover: servicesWithCharacteristicsToDiscover, timeout: timeout)
+            }
+            beginRetiringConnection(peripheral)
+            return
+        }
+        startConnection(to: peripheral, discover: servicesWithCharacteristicsToDiscover, timeout: timeout)
+    }
+
+    private func startConnection(to peripheral: CBPeripheral, discover servicesWithCharacteristicsToDiscover: ServicesWithCharacteristicsToDiscover, timeout: TimeInterval?) {
+        let peripheralID = peripheral.identifier
         peripheral.delegate = peripheralDelegate
         activePeripherals[peripheral.identifier] = peripheral
         restoredPeripherals[peripheral.identifier] = nil
@@ -223,6 +375,12 @@ final class Central {
                     central.disconnect(from: peripheralID)
                 }
             )},
+            timeoutAllowed: { [weak peripheral] in
+                #if os(iOS)
+                guard UIApplication.shared.applicationState == .active else { return false }
+                #endif
+                return peripheral?.state != .connected
+            },
             completion: papply(weak: self) { central, connectionChange in
                 switch connectionChange {
                 case .connected:
@@ -231,7 +389,12 @@ final class Central {
                     central.discoverServicesWithCharacteristics(
                         for: peripheral,
                         discover: servicesWithCharacteristicsToDiscover,
-                        completion: central.onServicesWithCharacteristicsInitialDiscovery
+                        completion: { [weak central] _, peripheral, errors in
+                            guard let central = central,
+                                  !central.retiringConnections.contains(peripheral.identifier)
+                            else { return }
+                            central.onServicesWithCharacteristicsInitialDiscovery(central, peripheral, errors)
+                        }
                     )
                 case .failedToConnect, .disconnected:
                     break
@@ -247,19 +410,34 @@ final class Central {
 
     func disconnect(from peripheralID: PeripheralID) {
         trace("disconnect_requested", device: peripheralID)
-        guard let peripheral = try? resolve(known: peripheralID)
-        else { return }
+        pendingConnections.removeValue(forKey: peripheralID)
+        guard let peripheral = try? resolve(known: peripheralID) else { return }
+        beginRetiringConnection(peripheral)
+    }
 
-        centralManager.cancelPeripheralConnection(peripheral)
+    private func beginRetiringConnection(_ peripheral: CBPeripheral) {
+        let peripheralID = peripheral.identifier
+        guard !retiringConnections.contains(peripheralID) else { return }
+        if peripheral.state == .disconnected && activePeripherals[peripheralID] == nil &&
+            restoredPeripherals[peripheralID] == nil { return }
+        retiringConnections.insert(peripheralID)
+        // Even .disconnected can precede a queued terminal delegate callback.
+        // Only that callback releases ownership and authorizes a replacement.
+        var cancelledTask = false
+        connectRegistry.updateTask(key: peripheralID) {
+            cancelledTask = true
+            return $0.cancel(centralManager: centralManager, peripheral: peripheral, error: nil)
+        }
+        if !cancelledTask { centralManager.cancelPeripheralConnection(peripheral) }
     }
 
     func disconnectAll() {
-        activePeripherals
-            .values
-            .forEach { peripheral in
-                trace("disconnect_all_requested", device: peripheral.identifier)
-                centralManager.cancelPeripheralConnection(peripheral)
-            }
+        finishPendingRecoveries()
+        pendingConnections.removeAll()
+        Set(activePeripherals.keys).union(restoredPeripherals.keys).forEach { id in
+            trace("disconnect_all_requested", device: id)
+            disconnect(from: id)
+        }
     }
 
     func discoverServicesWithCharacteristics(
@@ -308,6 +486,7 @@ final class Central {
                 .contains(where: characteristic.properties.contains)
         else { throw Failure.notificationsNotSupported(characteristicInstance) }
 
+        traceStrideNotify("stride_notify_enqueued", characteristic: characteristic, enabled: state.isOn)
         characteristicNotifyRegistry.registerTask(
             key: characteristicInstance,
             params: .init(state: state),
@@ -316,10 +495,7 @@ final class Central {
             }
         )
 
-        characteristicNotifyRegistry.updateTasksUntilRunning(
-            key: characteristicInstance,
-            action: { $0.start(characteristic: characteristic) }
-        )
+        startNotifyTasks(for: characteristicInstance, characteristic: characteristic)
     }
 
     func read(characteristic characteristicInstance: CharacteristicInstance) throws {
@@ -404,6 +580,8 @@ final class Central {
     private func eject(_ peripheral: CBPeripheral, error: Error) {
         peripheral.delegate = nil
         activePeripherals[peripheral.identifier] = nil
+        restoredPeripherals[peripheral.identifier] = nil
+        uncertainStrideNotifications.remove(peripheral.identifier)
 
         servicesWithCharacteristicsDiscoveryRegistry.updateTasks(
             in: peripheral.identifier,

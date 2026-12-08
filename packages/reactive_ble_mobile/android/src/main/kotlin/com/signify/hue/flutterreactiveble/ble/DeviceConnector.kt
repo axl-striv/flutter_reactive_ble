@@ -114,7 +114,6 @@ internal class DeviceConnector(
                     )
                 } else {
                     connectDevice(rxBleDevice, shouldNotTimeout)
-                        .map<EstablishConnectionResult> { EstablishedConnection(rxBleDevice.macAddress, it) }
                 }
             }
             .onErrorReturn { error ->
@@ -152,20 +151,19 @@ internal class DeviceConnector(
     private fun connectDevice(
         rxBleDevice: RxBleDevice,
         shouldNotTimeout: Boolean,
-    ): Observable<RxBleConnection> =
-        rxBleDevice.establishConnection(shouldNotTimeout)
-            .compose {
-                if (shouldNotTimeout) {
-                    it
-                } else {
-                    it.timeout(
-                        Observable.timer(connectionTimeout.value, connectionTimeout.unit),
-                        Function<RxBleConnection, Observable<Unit>> {
-                            Observable.never<Unit>()
-                        },
-                    )
-                }
-            }
+    ): Observable<EstablishConnectionResult> {
+        val connection = rxBleDevice.establishConnection(shouldNotTimeout)
+            .map<EstablishConnectionResult> { EstablishedConnection(rxBleDevice.macAddress, it) }
+        if (shouldNotTimeout) return connection
+        // A timeout is a connection result, just like a reported GATT failure.
+        // If disconnect has replaced the switchMap subscription, RxJava can drop
+        // this stale result without sending an error to the global handler.
+        return connection.timeout(
+            Observable.timer(connectionTimeout.value, connectionTimeout.unit),
+            Function<EstablishConnectionResult, Observable<Unit>> { Observable.never<Unit>() },
+            Observable.just(EstablishConnectionFailure(rxBleDevice.macAddress, "Connection timed out")),
+        )
+    }
 
     internal fun clearGattCache(): Completable =
         currentConnection?.let { connection ->

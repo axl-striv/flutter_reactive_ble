@@ -10,6 +10,8 @@ import io.mockk.every
 import io.mockk.impl.annotations.MockK
 import io.mockk.verify
 import io.reactivex.Observable
+import io.reactivex.plugins.RxJavaPlugins
+import io.reactivex.schedulers.TestScheduler
 import io.reactivex.subjects.BehaviorSubject
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -149,6 +151,40 @@ class DeviceConnectorTest {
         fun removeDeviceFromQueue() {
             sut.connection.test()
             verify(exactly = 1) { connectionQueue.removeFromQueue(deviceId) }
+        }
+    }
+
+    @Test
+    fun timeoutReportsAnActiveAttemptAndDropsAReplacedAttempt() {
+        val clock = TestScheduler()
+        val undeliverables = mutableListOf<Throwable>()
+        val schedulerHandler = RxJavaPlugins.getComputationSchedulerHandler()
+        val errorHandler = RxJavaPlugins.getErrorHandler()
+        try {
+            RxJavaPlugins.setComputationSchedulerHandler { clock }
+            RxJavaPlugins.setErrorHandler { undeliverables.add(it) }
+            fun expireConnection(cancelDuringTimeout: Boolean) {
+                subject = BehaviorSubject.create()
+                every { connectionQueue.observeQueue() } returns subject
+                every { device.establishConnection(false) } returns Observable.create { emitter ->
+                    // Force the queue removal into the window after the timer won
+                    // and disposed GATT, before switchMap receives the old result.
+                    emitter.setCancellable { if (cancelDuringTimeout) subject.onNext(emptyList()) }
+                    clock.advanceTimeBy(1, TimeUnit.SECONDS)
+                }
+                sut = DeviceConnector(device, Duration(1, TimeUnit.SECONDS), updateListener, connectionQueue)
+                sut.connection.test()
+                subject.onNext(listOf(deviceId))
+            }
+
+            expireConnection(false)
+            expireConnection(true)
+            assertThat(undeliverables).isEmpty()
+            verify(exactly = 1) { updateListener.invoke(ConnectionUpdateError(deviceId, "Connection timed out")) }
+            verify(exactly = 1) { updateListener.invoke(ConnectionUpdateError(deviceId, "Device is not in queue")) }
+        } finally {
+            RxJavaPlugins.setErrorHandler(errorHandler)
+            RxJavaPlugins.setComputationSchedulerHandler(schedulerHandler)
         }
     }
 

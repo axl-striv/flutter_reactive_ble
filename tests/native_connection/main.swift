@@ -252,6 +252,15 @@ if !base {
         m.connected(p)
         precondition(m.connects.count == 2 && p.discoveryCalls == 1)
     }
+    scenario("missed connected event is rediscovered once, never cancelled") { c, m, p in
+        try! c.connect(to: p.identifier, discover: .all, timeout: 2)
+        m.connected(p)
+        p.delegate!.peripheral(p, didDiscoverServices: nil)
+        var results = [Bool]()
+        c.recoverPendingConnection(p.identifier) { results.append($0) }
+        c.recoverPendingConnection(p.identifier) { results.append($0) }
+        precondition(results == [false, false] && p.discoveryCalls == 2 && m.cancels.isEmpty)
+    }
     scenario("radio power loss ends recovery without allowing a replacement") { c, m, p in
         try! c.connect(to: p.identifier, discover: .all, timeout: 2)
         var results = [Bool]()

@@ -29,6 +29,10 @@ final class PeripheralTaskRegistry<Controller: PeripheralTaskController> {
         log("\(Controller.TaskSpec.tag) op enqueued, \(tasks.count) in queue, \(tasks.totalAdded) have been added over the lifetime")
     }
 
+    func hasTask(key: SubjectTask.Key) -> Bool {
+        return tasks.firstWith(key: key) != nil
+    }
+
     func updateTask(
         key: SubjectTask.Key,
         action: (Controller) -> SubjectTask

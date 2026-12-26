@@ -99,6 +99,7 @@ final class Central {
     // Native cancellation is asynchronous; keep ownership until its terminal callback.
     private var retiringConnections = Set<PeripheralID>()
     private var pendingConnections = [PeripheralID: () -> Void]()
+    private var silentCancelChecks = [PeripheralID: UUID]()
     private let servicesWithCharacteristicsDiscoveryRegistry = PeripheralTaskRegistry<ServicesWithCharacteristicsDiscoveryTaskController>()
     private let characteristicNotifyRegistry = PeripheralTaskRegistry<CharacteristicNotifyTaskController>()
     private let characteristicWriteRegistry = PeripheralTaskRegistry<CharacteristicWriteTaskController>()
@@ -162,6 +163,7 @@ final class Central {
 
     private func finishRetiringConnection(_ peripheral: CBPeripheral, change: ConnectionChange) {
         let id = peripheral.identifier
+        silentCancelChecks.removeValue(forKey: id)
         // Retire tasks without another radio cancellation: the old link is terminal.
         connectRegistry.updateTasks(in: id) { $0.retire(error: PluginError.connectionLost) }
         eject(peripheral, error: PluginError.connectionLost)
@@ -219,6 +221,7 @@ final class Central {
                         onConnectionChange(central, peripheral, .disconnected(error))
                     }
                     central.retiringConnections.removeAll()
+                    central.silentCancelChecks.removeAll()
                 }
                 onStateChange(central, state)
             },
@@ -237,10 +240,17 @@ final class Central {
                 if central.retiringConnections.contains(peripheral.identifier) {
                     if case .connected = change {
                         // A connection can win the race with cancellation. It is still retired.
+                        central.silentCancelChecks.removeValue(forKey: peripheral.identifier)
                         central.centralManager.cancelPeripheralConnection(peripheral)
                         return
                     }
                     central.finishRetiringConnection(peripheral, change: change)
+                    return
+                }
+                if case .connected = change, central.activePeripherals[peripheral.identifier] == nil,
+                   central.restoredPeripherals[peripheral.identifier] == nil {
+                    // A cancel we stopped waiting for still connected: nobody owns it.
+                    central.centralManager.cancelPeripheralConnection(peripheral)
                     return
                 }
                 central.connectRegistry.updateTask(
@@ -435,13 +445,32 @@ final class Central {
             restoredPeripherals[peripheralID] == nil { return }
         retiringConnections.insert(peripheralID)
         // Even .disconnected can precede a queued terminal delegate callback.
-        // Only that callback releases ownership and authorizes a replacement.
+        // Only that callback releases ownership and authorizes a replacement,
+        // or, for a link that was not up, 2 s without one (below).
+        let wasUp = peripheral.state == .connected
         var cancelledTask = false
         connectRegistry.updateTask(key: peripheralID) {
             cancelledTask = true
             return $0.cancel(centralManager: centralManager, peripheral: peripheral, error: nil)
         }
         if !cancelledTask { centralManager.cancelPeripheralConnection(peripheral) }
+        // A live link is always answered. A connect cancelled right after it was
+        // issued can get no callback from iOS at all (rig 2026-12-26: none in
+        // 15 min, while a cancel later in the attempt is answered in ms). Without
+        // one this peripheral stays retiring and every later connect waits
+        // behind it until the app restarts.
+        guard !wasUp else { return }
+        let check = UUID()
+        silentCancelChecks[peripheralID] = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak peripheral] in
+            guard let self = self, let peripheral = peripheral,
+                  self.silentCancelChecks[peripheralID] == check,
+                  self.retiringConnections.contains(peripheralID),
+                  peripheral.state != .connected else { return }
+            self.trace("retire_no_callback", device: peripheralID,
+                       fields: ["state": String(describing: peripheral.state)])
+            self.finishRetiringConnection(peripheral, change: .failedToConnect(nil))
+        }
     }
 
     func disconnectAll() {

@@ -213,16 +213,18 @@ if !base {
         m.connected(p)
         precondition(p.discoveryCalls == 1)
     }
-    scenario("missing terminal callback fails closed; a late callback still releases handoff") { c, m, p in
+    scenario("a connect iOS never answers releases handoff after 2 s, also the next time") { c, m, p in
         try! c.connect(to: p.identifier, discover: .all, timeout: 2)
-        p.state = .disconnected
         var results = [Bool]()
         c.recoverPendingConnection(p.identifier) { results.append($0) }
+        wait(2.2)
+        precondition(results == [true] && m.connects.count == 1)
+        m.connected(p) // iOS connects the cancelled attempt after all
+        precondition(m.cancels.count == 2, "A late success left a link nobody owns")
+        c.disconnect(from: p.identifier) // Dart drops its stream; iOS stays silent
         try! c.connect(to: p.identifier, discover: .all, timeout: 2)
-        wait(5.1)
-        precondition(results == [false] && m.connects.count == 1)
-        m.disconnected(p)
-        precondition(results == [false] && m.connects.count == 2)
+        wait(2.2)
+        precondition(results == [true] && m.connects.count == 2)
         m.connected(p)
         precondition(p.discoveryCalls == 1)
     }

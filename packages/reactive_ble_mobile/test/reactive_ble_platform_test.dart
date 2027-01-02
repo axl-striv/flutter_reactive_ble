@@ -66,6 +66,8 @@ void main() {
       late pb.ConnectToDeviceRequest request;
       setUp(() {
         request = pb.ConnectToDeviceRequest();
+        when(_methodChannel.invokeMethod<int>('connectToDevice', any))
+            .thenAnswer((_) async => null);
         when(_argsConverter.createConnectToDeviceArgs('id', any, any))
             .thenReturn(request);
       });
@@ -74,7 +76,7 @@ void main() {
         'It invokes methodchannel with correct method and arguments',
         () async {
           await _sut.connectToDevice('id', {}, null).first;
-          verify(_methodChannel.invokeMethod<void>(
+          verify(_methodChannel.invokeMethod<int>(
             'connectToDevice',
             request.writeToBuffer(),
           )).called(1);

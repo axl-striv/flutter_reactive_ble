@@ -117,9 +117,8 @@ class PluginController {
         call: MethodCall,
         result: Result,
     ) {
-        result.success(null)
         val connectDeviceMessage = pb.ConnectToDeviceRequest.parseFrom(call.arguments as ByteArray)
-        deviceConnectionHandler.connectToDevice(connectDeviceMessage)
+        result.success(deviceConnectionHandler.connectToDevice(connectDeviceMessage))
     }
 
     private fun clearGattCache(

@@ -9,7 +9,7 @@ class ReactiveBleMobilePlatform extends ReactiveBlePlatform {
     required ArgsToProtobufConverter argsToProtobufConverter,
     required ProtobufConverter protobufConverter,
     required MethodChannel bleMethodChannel,
-    required Stream<List<int>> connectedDeviceChannel,
+    required Stream<Object?> connectedDeviceChannel,
     required Stream<List<int>> charUpdateChannel,
     required Stream<List<int>> bleDeviceScanChannel,
     required Stream<List<int>> bleStatusChannel,
@@ -26,7 +26,10 @@ class ReactiveBleMobilePlatform extends ReactiveBlePlatform {
   final ArgsToProtobufConverter _argsToProtobufConverter;
   final ProtobufConverter _protobufConverter;
   final MethodChannel _bleMethodChannel;
-  final Stream<List<int>> _connectedDeviceRawStream;
+  final Stream<Object?> _connectedDeviceRawStream;
+  // Android returns the owning connector's sequence before Dart subscribes.
+  // Keep the lower bound across cancellation and event-channel reattachment.
+  final _latestAttempt = <String, int>{};
   final Stream<List<int>> _charUpdateRawStream;
   final Stream<List<int>> _bleDeviceScanRawStream;
   final Stream<List<int>> _bleStatusRawChannel;
@@ -40,7 +43,7 @@ class ReactiveBleMobilePlatform extends ReactiveBlePlatform {
   @override
   Stream<ConnectionStateUpdate> get connectionUpdateStream =>
       _connectionUpdateStream ??= _connectedDeviceRawStream
-          .map(_protobufConverter.connectionStateUpdateFrom)
+          .expand(_connectionUpdates)
           .map(
         (update) {
           _logger?.log(
@@ -49,6 +52,18 @@ class ReactiveBleMobilePlatform extends ReactiveBlePlatform {
           return update;
         },
       );
+
+  Iterable<ConnectionStateUpdate> _connectionUpdates(Object? raw) sync* {
+    if (raw case [final int attempt, final Uint8List bytes]) {
+      final update = _protobufConverter.connectionStateUpdateFrom(bytes);
+      if (attempt < (_latestAttempt[update.deviceId] ?? 0)) return;
+      _latestAttempt[update.deviceId] = attempt;
+      yield update;
+    } else {
+      // Darwin delivers the original bare protobuf.
+      yield _protobufConverter.connectionStateUpdateFrom(raw as List<int>);
+    }
+  }
 
   @override
   Stream<CharacteristicValue> get charValueUpdateStream =>
@@ -128,7 +143,7 @@ class ReactiveBleMobilePlatform extends ReactiveBlePlatform {
       'Connect to device: $id, servicesWithCharacteristicsToDiscover: $servicesWithCharacteristicsToDiscover, timeout: $connectionTimeout',
     );
     return _bleMethodChannel
-        .invokeMethod<void>(
+        .invokeMethod<int>(
           "connectToDevice",
           _argsToProtobufConverter
               .createConnectToDeviceArgs(
@@ -138,6 +153,11 @@ class ReactiveBleMobilePlatform extends ReactiveBlePlatform {
               )
               .writeToBuffer(),
         )
+        .then<void>((attempt) {
+          if (attempt != null && attempt > (_latestAttempt[id] ?? 0)) {
+            _latestAttempt[id] = attempt;
+          }
+        })
         .asStream();
   }
 
@@ -330,8 +350,7 @@ class ReactiveBleMobilePlatformFactory {
       protobufConverter: const ProtobufConverterImpl(),
       argsToProtobufConverter: const ArgsToProtobufConverterImpl(),
       bleMethodChannel: _bleMethodChannel,
-      connectedDeviceChannel:
-          connectedDeviceChannel.receiveBroadcastStream().cast<List<int>>(),
+      connectedDeviceChannel: connectedDeviceChannel.receiveBroadcastStream(),
       charUpdateChannel:
           charEventChannel.receiveBroadcastStream().cast<List<int>>(),
       bleDeviceScanChannel:

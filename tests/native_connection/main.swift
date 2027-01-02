@@ -213,18 +213,127 @@ if !base {
         m.connected(p)
         precondition(p.discoveryCalls == 1)
     }
-    scenario("missing terminal callback fails closed; a late callback still releases handoff") { c, m, p in
+    scenario("a connect iOS never answers releases handoff after 2 s, also the next time") { c, m, p in
         try! c.connect(to: p.identifier, discover: .all, timeout: 2)
-        p.state = .disconnected
         var results = [Bool]()
         c.recoverPendingConnection(p.identifier) { results.append($0) }
+        wait(2.2)
+        precondition(results == [true] && m.connects.count == 1)
+        m.connected(p) // iOS connects the cancelled attempt after all
+        precondition(m.cancels.count == 2, "A late success left a link nobody owns")
+        c.disconnect(from: p.identifier) // Dart drops its stream; iOS stays silent
         try! c.connect(to: p.identifier, discover: .all, timeout: 2)
-        wait(5.1)
-        precondition(results == [false] && m.connects.count == 1)
-        m.disconnected(p)
-        precondition(results == [false] && m.connects.count == 2)
+        wait(2.2)
+        precondition(results == [true] && m.connects.count == 2)
         m.connected(p)
         precondition(p.discoveryCalls == 1)
+        try! c.connect(to: p.identifier, discover: .all, timeout: 2)
+        m.disconnected(p) // A live link's cancellation has no fallback timer.
+        precondition(m.connects.count == 3)
+        m.failed(p)
+        precondition(c.activePeripherals.isEmpty && m.connects.count == 3)
+    }
+    scenario("a repeated cancel survives CoreBluetooth replacing the peripheral object") { c, m, p in
+        let id = p.identifier
+        let observer = NotificationCenter.default.addObserver(
+            forName: Notification.Name("striv.ble.nativeDiagnostic"), object: nil, queue: nil
+        ) { note in
+            guard note.userInfo?["event"] as? String == "retire_no_callback",
+                  note.userInfo?["device_id"] as? String == id.uuidString else { return }
+            precondition(note.userInfo?["state"] as? Int == CBPeripheralState.disconnecting.rawValue)
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        // Dart cancels after the first handoff released its active reference.
+        m.peripherals[id] = CBPeripheral(identifier: id)
+        m.peripherals[id]?.state = .disconnecting
+        c.disconnect(from: id)
+        m.peripherals[id] = p
+        try! c.connect(to: id, discover: .all, timeout: 5)
+        wait(2.2)
+        precondition(m.connects == [id] && c.activePeripherals[id] === p)
+    }
+    scenario("a late success cannot complete a different object with the same ID") { c, m, old in
+        let id = old.identifier, next = CBPeripheral(identifier: old.identifier)
+        try! c.connect(to: id, discover: .all, timeout: 5)
+        c.disconnect(from: id)
+        m.peripherals[id] = next
+        try! c.connect(to: id, discover: .all, timeout: 5)
+        wait(2.2)
+        let published = events.count
+        m.connected(old)
+        precondition(old.state == .disconnecting && next.discoveryCalls == 0 && events.count == published)
+        m.disconnected(old)
+        precondition(c.activePeripherals[id] === next && events.count == published)
+        m.connected(next)
+        precondition(next.discoveryCalls == 1)
+    }
+    for failed in [false, true] {
+        scenario("a late terminal callback cannot close a replacement (failed=\(failed))") { c, m, p in
+            try! c.connect(to: p.identifier, discover: .all, timeout: 5)
+            try! c.connect(to: p.identifier, discover: .all, timeout: 5)
+            wait(2.2)
+            let published = events.count
+            precondition(m.connects.count == 2)
+            if failed { m.failed(p) } else { m.disconnected(p) }
+            precondition(c.activePeripherals[p.identifier] === p && events.count == published)
+            precondition(m.connects.count == 3 && p.state == .connecting)
+            if failed {
+                m.failed(p)
+                precondition(c.activePeripherals.isEmpty && events.count == published + 1)
+            } else {
+                m.connected(p)
+                precondition(p.discoveryCalls == 1)
+                m.disconnected(p)
+                precondition(c.activePeripherals.isEmpty)
+            }
+        }
+    }
+    scenario("radio loss terminates a retry queued after a silent cancellation") { c, m, p in
+        try! c.connect(to: p.identifier, discover: .all, timeout: 5)
+        c.disconnect(from: p.identifier)
+        wait(2.2)
+        c.disconnect(from: p.identifier)
+        try! c.connect(to: p.identifier, discover: .all, timeout: 5)
+        let published = events.count
+        precondition(c.activePeripherals.isEmpty && m.connects.count == 1)
+        m.powered(.poweredOff)
+        precondition(events.count == published + 1, "Queued retry never received a terminal event")
+        m.powered(.poweredOn)
+        try! c.connect(to: p.identifier, discover: .all, timeout: 5)
+        m.connected(p)
+        precondition(m.connects.count == 2 && p.discoveryCalls == 1)
+    }
+    scenario("a callback while idle consumes only its own cancellation") { c, m, p in
+        for _ in 0..<2 {
+            try! c.connect(to: p.identifier, discover: .all, timeout: 5)
+            c.disconnect(from: p.identifier)
+            wait(2.2)
+        }
+        m.failed(p) // First cancellation, before the next connect.
+        let published = events.count
+        try! c.connect(to: p.identifier, discover: .all, timeout: 5)
+        m.disconnected(p) // Second cancellation, after the next connect.
+        precondition(c.activePeripherals[p.identifier] === p && events.count == published,
+                     "Idle callback discarded the next cancellation")
+        m.connected(p)
+        precondition(p.discoveryCalls == 1)
+    }
+    for bothLate in [false, true] {
+        scenario("each silent cancel protects one handoff (bothLate=\(bothLate))") { c, m, p in
+            func connect() { try! c.connect(to: p.identifier, discover: .all, timeout: 5) }
+            connect()
+            connect()
+            wait(2.2)
+            connect()
+            let published = events.count
+            if bothLate { wait(2.2) }
+            m.failed(p)
+            precondition(m.connects.count == (bothLate ? 4 : 2))
+            m.disconnected(p)
+            precondition(m.connects.count == (bothLate ? 5 : 3) && events.count == published)
+            m.connected(p)
+            precondition(p.discoveryCalls == 1)
+        }
     }
     scenario("late native success is preserved before its delegate callback") { c, m, p in
         try! c.connect(to: p.identifier, discover: .all, timeout: 0.02)

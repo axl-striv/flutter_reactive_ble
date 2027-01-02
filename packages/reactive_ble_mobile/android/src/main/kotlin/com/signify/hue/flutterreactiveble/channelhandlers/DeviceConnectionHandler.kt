@@ -29,12 +29,11 @@ class DeviceConnectionHandler(private val bleClient: com.signify.hue.flutterreac
         connectionUpdatesDisposable.dispose()
     }
 
-    fun connectToDevice(connectToDeviceMessage: pb.ConnectToDeviceRequest) {
+    fun connectToDevice(connectToDeviceMessage: pb.ConnectToDeviceRequest): Long =
         bleClient.connectToDevice(
             connectToDeviceMessage.deviceId,
             Duration(connectToDeviceMessage.timeoutInMs.toLong(), TimeUnit.MILLISECONDS),
         )
-    }
 
     fun disconnectDevice(deviceId: String) {
         bleClient.disconnectDevice(deviceId)
@@ -48,20 +47,13 @@ class DeviceConnectionHandler(private val bleClient: com.signify.hue.flutterreac
     private fun listenToConnectionChanges() =
         bleClient.connectionUpdateSubject
             .observeOn(AndroidSchedulers.mainThread())
-            .subscribe { update ->
-                when (update) {
-                    is com.signify.hue.flutterreactiveble.ble.ConnectionUpdateSuccess -> {
-                        handleDeviceConnectionUpdateResult(converter.convertToDeviceInfo(update))
-                    }
-                    is com.signify.hue.flutterreactiveble.ble.ConnectionUpdateError -> {
-                        handleDeviceConnectionUpdateResult(
-                            converter.convertConnectionErrorToDeviceInfo(update.deviceId, update.errorMessage),
-                        )
-                    }
+            .subscribe { event ->
+                val info = when (val update = event.update) {
+                    is com.signify.hue.flutterreactiveble.ble.ConnectionUpdateSuccess ->
+                        converter.convertToDeviceInfo(update)
+                    is com.signify.hue.flutterreactiveble.ble.ConnectionUpdateError ->
+                        converter.convertConnectionErrorToDeviceInfo(update.deviceId, update.errorMessage)
                 }
+                connectDeviceSink?.success(listOf(event.attemptId, info.toByteArray()))
             }
-
-    private fun handleDeviceConnectionUpdateResult(connectionUpdateMessage: pb.DeviceInfo) {
-        connectDeviceSink?.success(connectionUpdateMessage.toByteArray())
-    }
 }

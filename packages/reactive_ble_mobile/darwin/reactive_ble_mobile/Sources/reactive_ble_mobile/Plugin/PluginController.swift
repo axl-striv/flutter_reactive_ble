@@ -97,7 +97,9 @@ final class PluginController {
 
                 let message = DeviceInfo.with {
                     $0.id = peripheral.identifier.uuidString
-                    $0.connectionState = encode(peripheral.state)
+                    // Terminal for Dart even when Central ended a cancel iOS never
+                    // answered and the peripheral still reads connecting/disconnecting.
+                    $0.connectionState = encode(.disconnected)
                     if let error = failure {
                         $0.failure = GenericFailure.with {
                             $0.code = Int32(error.code.rawValue)

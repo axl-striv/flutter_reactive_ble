@@ -40,9 +40,9 @@ open class ReactiveBleClient(private val context: Context) : BleClient {
     private val allConnections = CompositeDisposable()
 
     companion object {
-        // this needs to be in companion update since background isolates respawn the event channels
-        // Fix for https://github.com/PhilipsHue/flutter_reactive_ble/issues/277
-        private val connectionUpdateBehaviorSubject: BehaviorSubject<ConnectionUpdate> =
+        // The channel can subscribe after the connection starts. Retain the
+        // latest update across background isolates so CONNECTING is not lost.
+        private val connectionUpdates: BehaviorSubject<ConnectionEvent> =
             BehaviorSubject.create()
 
         lateinit var rxBleClient: RxBleClient
@@ -50,8 +50,8 @@ open class ReactiveBleClient(private val context: Context) : BleClient {
         internal var activeConnections = mutableMapOf<String, DeviceConnector>()
     }
 
-    override val connectionUpdateSubject: BehaviorSubject<ConnectionUpdate>
-        get() = connectionUpdateBehaviorSubject
+    override val connectionUpdateSubject: BehaviorSubject<ConnectionEvent>
+        get() = connectionUpdates
 
     override fun initializeClient() {
         activeConnections = mutableMapOf()
@@ -105,32 +105,30 @@ open class ReactiveBleClient(private val context: Context) : BleClient {
     override fun connectToDevice(
         deviceId: String,
         timeout: Duration,
-    ) {
+    ): Long {
+        // Only a live connector opened by connectToDevice can still report to
+        // Dart. One a GATT call opened on its own, or one that already ended,
+        // would leave this attempt without any event, not even its timeout.
+        val existing = activeConnections[deviceId]
+        if (existing != null && (!existing.openedByConnect || existing.hasEnded)) {
+            disconnectDevice(deviceId)
+        }
+        val connector = getConnector(deviceId, timeout)
+        connector.openedByConnect = true
         allConnections.add(
-            getConnection(deviceId, timeout)
-                .subscribe({ result ->
-                    when (result) {
-                        is EstablishedConnection -> {
-                        }
-                        is EstablishConnectionFailure -> {
-                            connectionUpdateBehaviorSubject.onNext(
-                                ConnectionUpdateError(
-                                    deviceId,
-                                    result.errorMessage,
-                                ),
-                            )
-                        }
-                    }
+            connector.connection
+                .subscribe({
+                    // DeviceConnector publishes connection results exactly once.
                 }, { error ->
-                    connectionUpdateBehaviorSubject.onNext(
-                        ConnectionUpdateError(
-                            deviceId,
-                            error?.message
-                                ?: "unknown error",
+                    connectionUpdates.onNext(
+                        ConnectionEvent(
+                            connector.attemptId,
+                            ConnectionUpdateError(deviceId, error.message ?: "unknown error"),
                         ),
                     )
                 }),
         )
+        return connector.attemptId
     }
 
     override fun disconnectDevice(deviceId: String) {
@@ -139,8 +137,12 @@ open class ReactiveBleClient(private val context: Context) : BleClient {
     }
 
     override fun disconnectAllDevices() {
-        activeConnections.forEach { (device, connector) -> connector.disconnectDevice(device) }
-        allConnections.dispose()
+        val oldConnections = activeConnections.toMap()
+        activeConnections.clear()
+        oldConnections.forEach { (device, connector) -> connector.disconnectDevice(device) }
+        // Event channels may be opened again. dispose() permanently rejects
+        // every later connection subscription; clear() keeps the container usable.
+        allConnections.clear()
     }
 
     override fun clearGattCache(deviceId: String): Completable =
@@ -276,18 +278,15 @@ open class ReactiveBleClient(private val context: Context) : BleClient {
     internal open fun createDeviceConnector(
         device: RxBleDevice,
         timeout: Duration,
-    ) = DeviceConnector(device, timeout, connectionUpdateBehaviorSubject::onNext, connectionQueue)
+    ) = DeviceConnector(device, timeout, connectionUpdates::onNext, connectionQueue)
 
-    private fun getConnection(
-        deviceId: String,
-        timeout: Duration = Duration(0, TimeUnit.MILLISECONDS),
-    ): Observable<EstablishConnectionResult> {
-        val device = rxBleClient.getBleDevice(deviceId)
-        val connector =
-            activeConnections.getOrPut(deviceId) { createDeviceConnector(device, timeout) }
+    private fun getConnector(deviceId: String, timeout: Duration) =
+        activeConnections.getOrPut(deviceId) {
+            createDeviceConnector(rxBleClient.getBleDevice(deviceId), timeout)
+        }
 
-        return connector.connection
-    }
+    private fun getConnection(deviceId: String): Observable<EstablishConnectionResult> =
+        getConnector(deviceId, Duration(0, TimeUnit.MILLISECONDS)).connection
 
     private fun executeWriteOperation(
         deviceId: String,

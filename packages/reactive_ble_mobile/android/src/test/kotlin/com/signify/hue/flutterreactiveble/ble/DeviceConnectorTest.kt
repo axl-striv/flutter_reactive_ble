@@ -3,6 +3,7 @@ package com.signify.hue.flutterreactiveble.ble
 import com.google.common.truth.Truth.assertThat
 import com.polidea.rxandroidble2.RxBleConnection
 import com.polidea.rxandroidble2.RxBleDevice
+import com.polidea.rxandroidble2.exceptions.BleAlreadyConnectedException
 import com.signify.hue.flutterreactiveble.model.ConnectionState
 import com.signify.hue.flutterreactiveble.utils.Duration
 import io.mockk.MockKAnnotations
@@ -53,7 +54,7 @@ class DeviceConnectorTest {
         every { connectionQueue.removeFromQueue(any()) }.returns(Unit)
 
         subject.onNext(listOf(device.macAddress))
-        sut = DeviceConnector(device, Duration(0L, TimeUnit.MILLISECONDS), updateListener, connectionQueue)
+        sut = DeviceConnector(device, Duration(0L, TimeUnit.MILLISECONDS), { updateListener(it.update) }, connectionQueue)
     }
 
     @AfterEach
@@ -147,6 +148,16 @@ class DeviceConnectorTest {
         }
 
         @Test
+        fun `disconnect after failed attempt does not publish a second terminal event`() {
+            sut.connection.test()
+            sut.disconnectDevice(deviceId)
+            verify(exactly = 1) { updateListener.invoke(ConnectionUpdateError(deviceId, errorMessage)) }
+            verify(exactly = 0) {
+                updateListener.invoke(ConnectionUpdateSuccess(deviceId, ConnectionState.DISCONNECTED.code))
+            }
+        }
+
+        @Test
         @DisplayName("Remove device from queue")
         fun removeDeviceFromQueue() {
             sut.connection.test()
@@ -155,9 +166,54 @@ class DeviceConnectorTest {
     }
 
     @Test
+    fun waitsForAClosingLinkToBeReleased() {
+        val clock = TestScheduler()
+        val schedulerHandler = RxJavaPlugins.getComputationSchedulerHandler()
+        try {
+            RxJavaPlugins.setComputationSchedulerHandler { clock }
+            var released = false
+            every { device.establishConnection(true) } returns
+                Observable.defer {
+                    if (released) Observable.just(connection) else Observable.error(BleAlreadyConnectedException(deviceId))
+                }
+            val observer = sut.connection.test()
+
+            clock.advanceTimeBy(200, TimeUnit.MILLISECONDS)
+            assertThat(observer.values()).isEmpty()
+            released = true
+            clock.advanceTimeBy(50, TimeUnit.MILLISECONDS)
+
+            assertThat(observer.values().single()).isInstanceOf(EstablishedConnection::class.java)
+            verify(exactly = 0) { updateListener.invoke(match { it is ConnectionUpdateError }) }
+        } finally {
+            RxJavaPlugins.setComputationSchedulerHandler(schedulerHandler)
+        }
+    }
+
+    @Test
+    fun reportsALinkThatStaysHeld() {
+        val clock = TestScheduler()
+        val schedulerHandler = RxJavaPlugins.getComputationSchedulerHandler()
+        try {
+            RxJavaPlugins.setComputationSchedulerHandler { clock }
+            every { device.establishConnection(true) } returns
+                Observable.error(BleAlreadyConnectedException(deviceId))
+            val observer = sut.connection.test()
+
+            clock.advanceTimeBy(2, TimeUnit.SECONDS)
+
+            assertThat(observer.values().single()).isInstanceOf(EstablishConnectionFailure::class.java)
+            verify(exactly = 1) { updateListener.invoke(match { it is ConnectionUpdateError }) }
+        } finally {
+            RxJavaPlugins.setComputationSchedulerHandler(schedulerHandler)
+        }
+    }
+
+    @Test
     fun timeoutReportsAnActiveAttemptAndDropsAReplacedAttempt() {
         val clock = TestScheduler()
         val undeliverables = mutableListOf<Throwable>()
+        val attempts = mutableListOf<Long>()
         val schedulerHandler = RxJavaPlugins.getComputationSchedulerHandler()
         val errorHandler = RxJavaPlugins.getErrorHandler()
         try {
@@ -172,13 +228,18 @@ class DeviceConnectorTest {
                     emitter.setCancellable { if (cancelDuringTimeout) subject.onNext(emptyList()) }
                     clock.advanceTimeBy(1, TimeUnit.SECONDS)
                 }
-                sut = DeviceConnector(device, Duration(1, TimeUnit.SECONDS), updateListener, connectionQueue)
+                sut = DeviceConnector(device, Duration(1, TimeUnit.SECONDS), { event ->
+                    if (event.update is ConnectionUpdateError) attempts.add(event.attemptId)
+                    updateListener(event.update)
+                }, connectionQueue)
                 sut.connection.test()
                 subject.onNext(listOf(deviceId))
+                assertThat(attempts.last()).isEqualTo(sut.attemptId)
             }
 
             expireConnection(false)
             expireConnection(true)
+            assertThat(attempts).containsNoDuplicates()
             assertThat(undeliverables).isEmpty()
             verify(exactly = 1) { updateListener.invoke(ConnectionUpdateError(deviceId, "Connection timed out")) }
             verify(exactly = 1) { updateListener.invoke(ConnectionUpdateError(deviceId, "Device is not in queue")) }
@@ -189,9 +250,22 @@ class DeviceConnectorTest {
     }
 
     @Test
+    fun `repeated disconnect emits only one terminal update`() {
+        every { device.connectionState } returns RxBleConnection.RxBleConnectionState.CONNECTED
+        every { device.establishConnection(any()) } returns Observable.just(connection)
+        sut.connection.test()
+        sut.disconnectDevice(deviceId)
+        sut.disconnectDevice(deviceId)
+        verify(exactly = 1) {
+            updateListener.invoke(ConnectionUpdateSuccess(deviceId, ConnectionState.DISCONNECTED.code))
+        }
+    }
+
+    @Test
     @DisplayName("Dispose observable in case disconnecting")
     fun disposeOnDisconnect() {
         every { device.connectionState }.returns(RxBleConnection.RxBleConnectionState.DISCONNECTED)
+        every { device.establishConnection(any()) } returns Observable.never()
 
         sut.connection.test()
 

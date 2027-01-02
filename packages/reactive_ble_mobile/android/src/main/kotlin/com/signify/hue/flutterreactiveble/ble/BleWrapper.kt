@@ -41,6 +41,8 @@ data class ScanInfo(
     }
 }
 
+data class ConnectionEvent(val attemptId: Long, val update: ConnectionUpdate)
+
 sealed class ConnectionUpdate
 
 data class ConnectionUpdateSuccess(val deviceId: String, val connectionState: Int) : ConnectionUpdate()

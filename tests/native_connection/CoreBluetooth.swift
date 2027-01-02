@@ -1,7 +1,7 @@
 // Deterministic radio boundary; production Central, delegates and tasks are compiled unchanged.
 @_exported import Foundation
 public enum CBManagerState: Int { case unknown, resetting, unsupported, unauthorized, poweredOff, poweredOn }
-public enum CBPeripheralState { case disconnected, connecting, connected, disconnecting }
+public enum CBPeripheralState: Int { case disconnected, connecting, connected, disconnecting }
 public enum CBCharacteristicWriteType { case withResponse, withoutResponse }
 public struct CBUUID: Hashable { public let uuidString: String; public init(string: String) { uuidString = string } }
 public struct CBCharacteristicProperties: OptionSet {

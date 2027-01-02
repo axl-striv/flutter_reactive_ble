@@ -12,7 +12,7 @@ import java.util.UUID
 
 @Suppress("TooManyFunctions")
 interface BleClient {
-    val connectionUpdateSubject: BehaviorSubject<ConnectionUpdate>
+    val connectionUpdateSubject: BehaviorSubject<ConnectionEvent>
 
     fun initializeClient()
 
@@ -25,7 +25,7 @@ interface BleClient {
     fun connectToDevice(
         deviceId: String,
         timeout: Duration,
-    )
+    ): Long
 
     fun disconnectDevice(deviceId: String)
 
